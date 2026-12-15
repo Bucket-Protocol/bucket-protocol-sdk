@@ -104,6 +104,17 @@ const result = await client.getSuiClient().signAndExecuteTransaction({
 });
 ```
 
+**Post-quantum (ML-DSA-65) accounts:** the SDK only builds transactions, so any signature scheme Sui accepts works as the sender. To sign with an ML-DSA-65 key, install `@mysten/sui` >= 2.36.0 and swap the keypair; nothing else changes:
+
+```typescript
+import { MLDSA65Keypair } from '@mysten/sui/keypairs/mldsa65';
+
+const keypair = MLDSA65Keypair.deriveKeypair('your mnemonic');
+tx.setSender(keypair.getPublicKey().toSuiAddress());
+```
+
+An ML-DSA-65 key has a different address from an Ed25519 key derived from the same mnemonic, so existing positions and savings stay with the old address until you move them or set up an address alias. Read Sui's [post-quantum signatures guide](https://docs.sui.io/develop/transactions/transaction-auth/post-quantum-signatures) and test key storage and recovery before moving funds.
+
 **Repay debt and withdraw collateral:**
 
 ```typescript
