@@ -792,9 +792,9 @@ const accountRequest = await client.newAccountRequest(tx, {
 });
 ```
 
-## Integration with Pyth Oracle
+## Price Sources
 
-The SDK integrates with Pyth Network for price feeds without requiring the Pyth SDK. Methods that use `aggregatePrices()` (e.g. `getOraclePrices`, `buildManagePositionTransaction` with borrow/withdraw, `buildPSMSwapInTransaction`, `buildPSMSwapOutTransaction`) read each coin type's Pyth price object as it stands on chain; the SDK does not call Hermes or push a Pyth price update. A reading older than the on-chain tolerance is ignored, and the transaction aborts `ERiskyPrice` when the remaining price sources do not clear the aggregator's weight threshold.
+Methods that use `aggregatePrices()` (e.g. `getOraclePrices`, `buildManagePositionTransaction` with borrow/withdraw, `buildPSMSwapInTransaction`, `buildPSMSwapOutTransaction`) feed each coin type's price sources to its on-chain aggregator: Supra's push oracle, the liquid-staking rules (SUI price × staking rate), and Pyth Lazer. The Pyth pull oracle (`pyth_rule`) is no longer fed. A source that has no fresh price abstains, and the transaction aborts `ERiskyPrice` when the remaining sources do not clear the aggregator's weight threshold.
 
 ### Pyth Lazer
 
@@ -815,7 +815,7 @@ const client = await BucketClient.initialize({
 
 `endpoint` is one base URL or a list tried in order (5 s each); it defaults to Pyth's three Lazer hosts. Each request carries exactly one feed id, with the properties in the exported `LAZER_PROPERTIES`, so a proxy can accept one supported id per request and set the channel and properties itself.
 
-Lazer is fail-soft. Without `pythLazer`, or when a feed's update cannot be fetched, the SDK leaves that feed out and still feeds every other source, including the on-chain Pyth price object; nothing throws. Whether a price results is decided on chain: once the Lazer rule carries aggregator weight, a transaction without the Lazer feed aborts `EMissingPriceSource`. Never ship the access token to a browser.
+Lazer is fail-soft. Without `pythLazer`, or when a feed's update cannot be fetched, the SDK leaves that feed out and still feeds every other source; nothing throws. Whether a price results is decided on chain: once the Lazer rule carries aggregator weight, a transaction without the Lazer feed aborts `EMissingPriceSource`. Never ship the access token to a browser.
 
 ## Best Practices
 

@@ -1,8 +1,7 @@
 /**
  * Unit tests for the PTB shape `aggregateBasicPrices` builds.
  *
- * Pyth's price-object lookup is mocked, so these assert command
- * order and coverage without touching the network. The invariant under test is the
+ * Nothing here touches the network: these assert command order and coverage. The invariant under test is the
  * LST one: `<lst>_rule::feed` takes the aggregated `PriceResult<SUI>`, so
  * `aggregate<SUI>` has to be an earlier command in the same PTB — including when
  * the caller asks for an LST on its own and never mentions SUI.
@@ -10,11 +9,10 @@
 import type { SuiGrpcClient } from '@mysten/sui/grpc';
 import { Transaction } from '@mysten/sui/transactions';
 import { normalizeStructTag } from '@mysten/sui/utils';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { BucketClient } from '../../src/client.js';
 import type { AggregatorObjectInfo, ConfigType, SharedObjectRef } from '../../src/types/index.js';
-import * as pyth from '../../src/utils/pyth.js';
 import type { PythLazerOptions } from '../../src/utils/pythLazer.js';
 
 const SUI = normalizeStructTag('0x2::sui::SUI');
@@ -123,29 +121,6 @@ function aggregateIndex(tx: Transaction, coinType: string): number {
   );
 }
 
-/**
- * Object id of the `PriceInfoObject` handed to `pyth_rule::feed<coinType>`.
- *
- * The mocked `resolvePythPriceInfoObjectIds` returns each feed id as its own object
- * id, so this traces a coin type back to the Pyth feed it was actually priced
- * from — the alignment between the feed-id list and the collector loop.
- */
-function pythFeedObjectId(tx: Transaction, coinType: string): string | undefined {
-  const data = tx.getData();
-  const call = data.commands.find(
-    (command) =>
-      command.$kind === 'MoveCall' &&
-      command.MoveCall.module === 'pyth_rule' &&
-      command.MoveCall.function === 'feed' &&
-      normalizeStructTag(command.MoveCall.typeArguments[0] ?? '') === coinType,
-  );
-  if (call?.$kind !== 'MoveCall') return undefined;
-  const priceInfoArg = call.MoveCall.arguments.at(-1);
-  if (priceInfoArg?.$kind !== 'Input') return undefined;
-  const input = data.inputs[priceInfoArg.Input];
-  return input?.$kind === 'UnresolvedObject' ? input.UnresolvedObject.objectId : undefined;
-}
-
 /** Index among all commands (not just Move calls) of `pyth_lazer_rule::feed<coinType>`. */
 function feedIndexInCommands(tx: Transaction, coinType: string): number {
   return tx
@@ -166,12 +141,6 @@ function makeClient(pythLazer?: PythLazerOptions) {
     pythLazer,
   });
 }
-
-beforeEach(() => {
-  // Return each feed id as its own price info object id, so a coin type can be
-  // traced back to the feed it was priced from.
-  vi.spyOn(pyth, 'resolvePythPriceInfoObjectIds').mockImplementation(async (_client, _state, feedIds) => [...feedIds]);
-});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -234,17 +203,6 @@ describe('unit/aggregateBasicPrices', () => {
     expect(aggregateIndex(tx, USDC)).toBeLessThan(aggregateIndex(tx, HASUI));
   });
 
-  it('prices each coin type from its own Pyth feed once SUI is pulled in', async () => {
-    const tx = new Transaction();
-    // The pulled-in SUI is appended past the caller's list, so a feed id read by
-    // position would hand haSUI the wrong price info object.
-    await makeClient().aggregateBasicPrices(tx, { coinTypes: [HASUI, USDC] });
-
-    expect(pythFeedObjectId(tx, HASUI)).toBe(address(0x51));
-    expect(pythFeedObjectId(tx, USDC)).toBe(address(0x53));
-    expect(pythFeedObjectId(tx, SUI)).toBe(address(0x50));
-  });
-
   it('leaves a non-LST request untouched', async () => {
     const tx = new Transaction();
     const results = await makeClient().aggregateBasicPrices(tx, { coinTypes: [USDC] });
@@ -255,7 +213,7 @@ describe('unit/aggregateBasicPrices', () => {
     expect(aggregateIndex(tx, SUI)).toBe(-1);
   });
 
-  it('still rejects a derivative, which has no Pyth feed of its own', async () => {
+  it('still rejects a derivative, which is not a basic aggregator', async () => {
     const tx = new Transaction();
     await expect(makeClient().aggregateBasicPrices(tx, { coinTypes: [SCALLOP_HASUI] })).rejects.toThrow(
       'has no basic price',
@@ -264,37 +222,43 @@ describe('unit/aggregateBasicPrices', () => {
 });
 
 /**
- * The SDK pushes no Pyth update: the PTB reads Pyth's price objects as they stand.
- * The freshness decision is on-chain: `pyth_rule::feed` abstains on a stale
- * reading, and `aggregate` aborts `ERiskyPrice` if nothing left clears the weight
- * threshold.
+ * `pyth_rule` is gone from the PTB. It abstained on every coin type and carries
+ * no aggregator weight, so nothing on chain asks for it; the direct sources are
+ * Supra, the LST rules and (when configured) Lazer.
  */
-describe('unit/aggregateBasicPrices Pyth read', () => {
-  it('feeds pyth_rule, because omitting it aborts EMissingPriceSource', async () => {
+describe('unit/aggregateBasicPrices direct sources', () => {
+  it('does not feed pyth_rule or touch a Pyth price object', async () => {
     const tx = new Transaction();
 
-    const results = await makeClient().aggregateBasicPrices(tx, { coinTypes: [USDC] });
+    const results = await makeClient().aggregateBasicPrices(tx, { coinTypes: [HASUI, USDC] });
 
-    expect(results).toHaveLength(1);
-    const calls = moveCalls(tx);
-    // Abstaining counts as collected; omitting the call does not.
-    expect(calls.filter((call) => call.target === 'pyth_rule::feed')).toHaveLength(1);
-    expect(aggregateIndex(tx, USDC)).toBeGreaterThanOrEqual(0);
-    expect(pythFeedObjectId(tx, USDC)).toBe(address(0x53));
-  });
-
-  it('adds no VAA verify, no price update and no update fee', async () => {
-    const tx = new Transaction();
-
-    await makeClient().aggregateBasicPrices(tx, { coinTypes: [HASUI] });
-
+    expect(results).toHaveLength(2);
     const targets = moveCalls(tx).map((call) => call.target);
-    expect(targets).not.toContain('vaa::parse_and_verify');
+    expect(targets.some((target) => target.startsWith('pyth_rule::'))).toBe(false);
     expect(targets).not.toContain('pyth::update_single_price_feed');
-    expect(tx.getData().commands.some((command) => command.$kind === 'SplitCoins')).toBe(false);
+    // Clock aside, every object input is a shared ref the SDK already holds:
+    // nothing is left for the builder to look up.
+    expect(
+      tx
+        .getData()
+        .inputs.filter((input) => input.$kind === 'UnresolvedObject')
+        .map((input) => (input.$kind === 'UnresolvedObject' ? input.UnresolvedObject.objectId : '')),
+    ).toEqual([]);
   });
 
-  it('does not call any off-chain endpoint', async () => {
+  it('feeds Supra for a coin type it covers, between the collector and the aggregate', async () => {
+    const tx = new Transaction();
+
+    await makeClient().aggregateBasicPrices(tx, { coinTypes: [USDC] });
+
+    expect(moveCalls(tx).map((call) => call.target)).toEqual([
+      'collector::new',
+      'supra_rule::feed',
+      'aggregator::aggregate',
+    ]);
+  });
+
+  it('does not call any off-chain endpoint without pythLazer options', async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
     const tx = new Transaction();
@@ -305,18 +269,6 @@ describe('unit/aggregateBasicPrices Pyth read', () => {
     } finally {
       vi.unstubAllGlobals();
     }
-  });
-
-  it('propagates a missing price object instead of building a malformed PTB', async () => {
-    vi.spyOn(pyth, 'resolvePythPriceInfoObjectIds').mockRejectedValue(
-      new Error('Price feed 0x… not found; create it first'),
-    );
-    const tx = new Transaction();
-
-    await expect(makeClient().aggregateBasicPrices(tx, { coinTypes: [USDC] })).rejects.toThrow(
-      'not found; create it first',
-    );
-    expect(tx.getData().commands).toHaveLength(0);
   });
 });
 
@@ -362,7 +314,7 @@ describe('unit/aggregateBasicPrices Pyth Lazer', () => {
     const targets = moveCalls(tx).map((call) => call.target);
     expect(targets).not.toContain('pyth_lazer::parse_and_verify_le_ecdsa_update_v2');
     expect(targets).not.toContain('pyth_lazer_rule::feed');
-    expect(targets.filter((target) => target === 'pyth_rule::feed')).toHaveLength(2);
+    expect(targets.filter((target) => target === 'supra_rule::feed')).toHaveLength(2);
   });
 
   it('fetches and verifies one update per feed, ahead of every collector', async () => {
@@ -439,7 +391,7 @@ describe('unit/aggregateBasicPrices Pyth Lazer', () => {
     expect(verifyIndexes(tx)).toEqual([0]);
   });
 
-  it('still feeds pyth_rule and Supra when every Lazer fetch fails', async () => {
+  it('still feeds Supra and aggregates when every Lazer fetch fails', async () => {
     stubLazer([7, 11]);
     const tx = new Transaction();
 
@@ -449,9 +401,9 @@ describe('unit/aggregateBasicPrices Pyth Lazer', () => {
     const targets = moveCalls(tx).map((call) => call.target);
     expect(targets).not.toContain('pyth_lazer::parse_and_verify_le_ecdsa_update_v2');
     expect(targets).not.toContain('pyth_lazer_rule::feed');
-    expect(targets.filter((target) => target === 'pyth_rule::feed')).toHaveLength(2);
     expect(targets.filter((target) => target === 'supra_rule::feed')).toHaveLength(2);
-    expect(pythFeedObjectId(tx, USDC)).toBe(address(0x53));
+    expect(aggregateIndex(tx, SUI)).toBeGreaterThan(0);
+    expect(aggregateIndex(tx, USDC)).toBeGreaterThan(0);
   });
 
   it('drops only the feed that failed', async () => {
@@ -479,7 +431,7 @@ describe('unit/aggregateBasicPrices Pyth Lazer', () => {
 
     const targets = moveCalls(tx).map((call) => call.target);
     expect(targets).not.toContain('pyth_lazer_rule::feed');
-    expect(targets).toContain('pyth_rule::feed');
+    expect(targets).toContain('supra_rule::feed');
     expect(aggregateIndex(tx, USDC)).toBeGreaterThan(0);
   });
 });
