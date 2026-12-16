@@ -258,6 +258,8 @@ Bucket uses **Pyth Network** as its oracle. The SDK handles price feeds automati
 2. Feeds it, and any other source the coin type has, to the on-chain price aggregator
 3. Passes the aggregated price to CDP/PSM operations
 
+Pyth Lazer is the one source that needs off-chain data (a signed update per feed, fetched with a Pyth access token). It is attempted only when the client is created with `pythLazer` options: `{ apiKey }` server-side, or `{ endpoint }` pointing at a backend proxy that adds the token. It is fail-soft: without the options, or when the fetch fails, the feed is left out and the other sources are still fed. Once the Lazer rule carries aggregator weight, a transaction without the Lazer feed aborts `EMissingPriceSource`. Never put the access token in browser code.
+
 A Pyth reading older than the on-chain tolerance is ignored. If the remaining sources do not clear the aggregator's weight threshold, the transaction aborts `ERiskyPrice`.
 
 ### Basic vs Derivative Prices
