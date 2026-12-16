@@ -39,7 +39,7 @@ import { queryAllConfig } from '@/utils/bucketConfig.js';
 import { convertOnchainConfig, enrichSharedObjectRefs } from '@/utils/configAdapter.js';
 import { coinWithBalance, destroyZeroCoin, getZeroCoin } from '@/utils/index.js';
 import { PythCache, resolvePythPriceInfoObjectIds } from '@/utils/pyth.js';
-import { fetchPythLazerUpdate, PYTH_LAZER_PROPERTIES, PythLazerOptions } from '@/utils/pythLazer.js';
+import { fetchPythLazerUpdate, PythLazerOptions } from '@/utils/pythLazer.js';
 
 import { VaultRewarder } from '@/_generated/bucket_v2_borrow_incentive/borrow_incentive.js';
 import { PositionData, Vault } from '@/_generated/bucket_v2_cdp/vault.js';
@@ -88,8 +88,8 @@ export class BucketClient {
   private network: Network;
   private pythCache = new PythCache();
   private pythLazer?: PythLazerOptions;
-  /** The verified Lazer `Update` already in a transaction, and the feed ids it covers. */
-  private lazerUpdates = new WeakMap<Transaction, { feedIds: Set<number>; update: TransactionArgument }>();
+  /** The verified Lazer `Update`s already in a transaction, by feed id. */
+  private lazerUpdateCache = new WeakMap<Transaction, Map<number, TransactionArgument>>();
 
   /**
    * @description Creates a BucketClient with config fetched from on-chain.
@@ -101,9 +101,10 @@ export class BucketClient {
    *   stored for use on refreshConfig() only.
    * @param configOverrides - Optional overrides (e.g. PYTH_STATE_ID). Applied when
    *   fetching from chain; when config is provided, used only after refreshConfig().
-   * @param pythLazer - Optional. Turns on the Pyth Lazer price source: an access token, a
-   *   proxy endpoint, or your own fetcher. Without it no Lazer call is added to a PTB,
-   *   which aborts `EMissingPriceSource` once `PythLazerRule` carries aggregator weight.
+   * @param pythLazer - Optional. Turns on the Pyth Lazer price source: an access token
+   *   (server side) or a proxy endpoint (browser). Without it, or when the fetch fails, a
+   *   PTB carries the other sources only, which aborts `EMissingPriceSource` once
+   *   `PythLazerRule` carries aggregator weight.
    */
   constructor({
     suiClient,
@@ -1086,73 +1087,75 @@ export class BucketClient {
   }
 
   /**
-   * @description Put one verified Pyth Lazer `Update` covering `coinTypes` into
-   * the PTB and return it, or `undefined` when Lazer is not in play: the client
-   * has no `pythLazer` options, the rule is not deployed on this network, or none
-   * of the coin types has a Lazer feed.
+   * @description Put a verified Pyth Lazer `Update` into the PTB for each Lazer
+   * feed `coinTypes` need, and return them by feed id. Empty when Lazer is not in
+   * play: the client has no `pythLazer` options, the rule is not deployed on this
+   * network, or none of the coin types has a Lazer feed.
    *
-   * One signed message covers every feed and costs one signature check, so a
-   * transaction needs a single verify call however many coin types it prices. An
-   * update already verified in `tx` is reused when it covers the feeds asked for.
+   * Fail-soft: a feed whose update cannot be fetched is simply absent from the
+   * result, and its coin types are priced from their other sources (`pyth_rule`
+   * reading the on-chain price object, Supra). Whether that still makes a price
+   * is decided on chain.
    *
-   * A failed fetch throws rather than skipping the feed. Skipping would be
-   * silent only until `PythLazerRule` carries weight, and from then on it would
-   * surface as an on-chain `EMissingPriceSource` with no hint of the cause.
+   * All fetches finish before the first command is added. An update already
+   * verified in `tx` is reused, so coin types sharing a feed (the BTC wrappers)
+   * and repeated calls on one transaction cost one verify per feed.
    */
-  private async lazerUpdate(tx: Transaction, coinTypes: string[]): Promise<TransactionArgument | undefined> {
+  private async lazerUpdates(tx: Transaction, coinTypes: string[]): Promise<Map<number, TransactionArgument>> {
     const lazer = getLazerConfig(this.network);
-    if (!lazer || !this.pythLazer) return undefined;
-    const feedIds = [
+    if (!lazer || !this.pythLazer) return new Map();
+    let verified = this.lazerUpdateCache.get(tx);
+    if (!verified) {
+      verified = new Map();
+      this.lazerUpdateCache.set(tx, verified);
+    }
+    const missing = [
       ...new Set(
         coinTypes
           .map((coinType) => getLazerFeedId(this.network, coinType))
-          .filter((feedId): feedId is number => feedId !== undefined),
+          .filter((feedId): feedId is number => feedId !== undefined && !verified.has(feedId)),
       ),
     ].sort((a, b) => a - b);
-    if (!feedIds.length) return undefined;
 
-    const verified = this.lazerUpdates.get(tx);
-    if (verified && feedIds.every((feedId) => verified.feedIds.has(feedId))) return verified.update;
-
-    const request = {
-      feedIds,
-      channel: this.pythLazer.channel ?? lazer.channel,
-      properties: PYTH_LAZER_PROPERTIES,
-    };
-    const bytes = this.pythLazer.fetchUpdate
-      ? await this.pythLazer.fetchUpdate(request)
-      : await fetchPythLazerUpdate({
-          endpoint: this.pythLazer.endpoint ?? lazer.endpoint,
-          apiKey: this.pythLazer.apiKey,
-          request,
-        });
-    const update = tx.moveCall({
-      target: `${lazer.verifierPackageId}::pyth_lazer::parse_and_verify_le_ecdsa_update_v2`,
-      arguments: [tx.sharedObjectRef(lazer.stateObj), tx.object.clock(), tx.pure.vector('u8', bytes)],
+    const { apiKey, endpoint } = this.pythLazer;
+    const fetched = await Promise.all(
+      missing.map((feedId) => fetchPythLazerUpdate({ feedId, channel: lazer.channel, apiKey, endpoint })),
+    );
+    missing.forEach((feedId, i) => {
+      const bytes = fetched[i];
+      if (!bytes) return;
+      verified.set(
+        feedId,
+        tx.moveCall({
+          target: `${lazer.verifierPackageId}::pyth_lazer::parse_and_verify_le_ecdsa_update_v2`,
+          arguments: [tx.sharedObjectRef(lazer.stateObj), tx.object.clock(), tx.pure.vector('u8', bytes)],
+        }),
+      );
     });
-    this.lazerUpdates.set(tx, { feedIds: new Set(feedIds), update });
-    return update;
+    return verified;
   }
 
   /**
    * @description Contribute the Pyth Lazer price to a collector, where the coin
-   * type has a Lazer feed id on chain. No-op otherwise, and when `update` is
-   * `undefined` (see `lazerUpdate`).
+   * type has a Lazer feed id on chain and its update was fetched. No-op otherwise
+   * (see `lazerUpdates`).
    *
    * `pyth_lazer_rule::feed<T>` aborts only for a coin type with no feed id
-   * configured, which the feed id table rules out. A stale update, a feed missing
-   * from it, or a failed confidence gate abstains on-chain.
+   * configured, which the feed id table rules out. A stale update or a failed
+   * confidence gate abstains on-chain.
    */
   private feedLazerPrice(
     tx: Transaction,
     {
       coinType,
       collector,
-      update,
-    }: { coinType: string; collector: TransactionArgument; update: TransactionArgument | undefined },
+      updates,
+    }: { coinType: string; collector: TransactionArgument; updates: Map<number, TransactionArgument> },
   ): void {
     const lazer = getLazerConfig(this.network);
-    if (!lazer || !update || getLazerFeedId(this.network, coinType) === undefined) return;
+    const feedId = getLazerFeedId(this.network, coinType);
+    const update = feedId === undefined ? undefined : updates.get(feedId);
+    if (!lazer || !update) return;
     tx.moveCall({
       target: `${lazer.packageId}::pyth_lazer_rule::feed`,
       typeArguments: [coinType],
@@ -1254,8 +1257,7 @@ export class BucketClient {
       pythPriceIds.push(aggregator.Pyth.pythPriceId);
     }
     const priceInfoObjIds = await this.resolvePythFeedInputs(config, pythPriceIds);
-    // Fetched before any command is added, so a failed fetch leaves `tx` untouched.
-    const lazerUpdate = await this.lazerUpdate(tx, buildCoinTypes);
+    const lazerUpdates = await this.lazerUpdates(tx, buildCoinTypes);
 
     // Build every non-LST collector first, then the LST ones, and return in the
     // caller's original order. The sort is stable, so both groups keep it.
@@ -1283,7 +1285,7 @@ export class BucketClient {
         ],
       });
       this.feedSupraPrice(tx, { coinType, collector });
-      this.feedLazerPrice(tx, { coinType, collector, update: lazerUpdate });
+      this.feedLazerPrice(tx, { coinType, collector, updates: lazerUpdates });
       this.feedLstPrice(tx, { coinType, collector, priceResults: byCoinType });
       const priceResult = tx.moveCall({
         target: `${config.ORACLE_PACKAGE_ID}::aggregator::aggregate`,

@@ -11,17 +11,19 @@ import type { Network, SharedObjectRef } from '@/types/index.js';
  *
  * ## How it differs from every other source
  *
- * Lazer is the only source that needs **off-chain data**: one signed `leEcdsa`
- * update, fetched from Pyth's HTTP API with a Bearer token, verified once per PTB
- * by `pyth_lazer::parse_and_verify_le_ecdsa_update_v2`, and then read by one
- * `pyth_lazer_rule::feed<T>` per coin type. The SDK therefore feeds Lazer only
- * when the client was created with `pythLazer` options; without them it emits no
- * Lazer call at all.
+ * Lazer is the only source that needs **off-chain data**: a signed `leEcdsa`
+ * update per feed, fetched from Pyth's HTTP API with a Bearer token, verified by
+ * `pyth_lazer::parse_and_verify_le_ecdsa_update_v2`, and then read by
+ * `pyth_lazer_rule::feed<T>`. The SDK attempts that only when the client was
+ * created with `pythLazer` options.
  *
- * That is safe only while `PythLazerRule` carries no aggregator weight. Once it
- * does, `aggregate` aborts `EMissingPriceSource` for any PTB that did not call
- * `feed`, and there is no way to call `feed` without a verified update. So every
- * consumer has to be configured for Lazer *before* the weight transaction.
+ * Lazer is fail-soft. Without the options, or when the fetch fails, the feed is
+ * left out and the PTB still carries every other source: `pyth_rule` reading the
+ * on-chain price object, Supra, the LST rules. While `PythLazerRule` carries no
+ * aggregator weight that changes nothing. Once it does, `aggregate` aborts
+ * `EMissingPriceSource` for a PTB without the Lazer `feed`, and there is no way
+ * to call `feed` without a verified update, so a consumer has to be able to
+ * reach Lazer *before* the weight transaction.
  *
  * ## The feed id table is a safety boundary
  *
@@ -30,7 +32,7 @@ import type { Network, SharedObjectRef } from '@/types/index.js';
  * update, stale, no confidence, wide confidence) abstains. So the coin types
  * below must stay a subset of what is configured on chain. The ids themselves
  * also have to match the on-chain ones, because they are what the update is
- * requested for: a coin type whose id is not in the update abstains.
+ * requested for: a coin type whose id is not in its update abstains.
  *
  * Mirrors `v2-move-contracts/scripts/pyth_lazer_rule/config.ts`. The LSTs
  * (haSUI, vSUI, afSUI) and SCA have no live Lazer feed and are absent on purpose.
@@ -47,8 +49,6 @@ export type LazerConfig = {
   verifierPackageId: string;
   /** Pyth's shared Lazer `State`, passed immutably. */
   stateObj: SharedObjectRef;
-  /** Lazer HTTP API base; updates come from `POST {endpoint}/v1/latest_price`. */
-  endpoint: string;
   /**
    * Slowest channel any Pyth Pro plan serves and every feed below publishes on.
    * A print is at most 1 s old against the rule's 30 s tolerance.
@@ -89,7 +89,6 @@ export const LAZER_CONFIG: Record<Network, LazerConfig | undefined> = {
       initialSharedVersion: '85316307',
       mutable: false,
     },
-    endpoint: 'https://pyth-lazer.dourolabs.app',
     channel: 'fixed_rate@1000ms',
     feedIds: new Map(MAINNET_LAZER_FEED_IDS.map(([coinType, feedId]) => [normalizeStructTag(coinType), feedId])),
   },

@@ -798,7 +798,7 @@ The SDK integrates with Pyth Network for price feeds without requiring the Pyth 
 
 ### Pyth Lazer
 
-Pyth Lazer (Pyth Pro) is a second Pyth source, and the only one that needs data from off chain: a signed update fetched from Pyth's API with an access token. Pass `pythLazer` to turn it on; the SDK then fetches one update per transaction, verifies it on chain and feeds it for every coin type that has a Lazer feed.
+Pyth Lazer (Pyth Pro) is a second Pyth source, and the only one that needs data from off chain: a signed update per feed, fetched from Pyth's API with an access token. Pass `pythLazer` to turn it on; the SDK then fetches the update for each Lazer feed a transaction needs, verifies it on chain and feeds it.
 
 ```typescript
 // Server side: the token stays in your process
@@ -807,18 +807,15 @@ const client = await BucketClient.initialize({
 });
 
 // Browser: point at your own backend, which adds the token and forwards
-// POST /v1/latest_price to Pyth
+// POST /v1/latest_price to Pyth. No Authorization header is sent without apiKey.
 const client = await BucketClient.initialize({
-  pythLazer: { endpoint: 'https://your-backend.example/pyth-lazer' },
-});
-
-// Or supply the update bytes yourself (a cache, a websocket subscription)
-const client = await BucketClient.initialize({
-  pythLazer: { fetchUpdate: async ({ feedIds, channel, properties }) => getLeEcdsaUpdate(feedIds) },
+  pythLazer: { endpoint: '/api/lazer' },
 });
 ```
 
-Without `pythLazer` the SDK adds no Lazer call. That is fine only while the Lazer rule carries no aggregator weight: once it does, every transaction that prices a Lazer-covered coin type aborts `EMissingPriceSource` unless the client is configured. A failed update fetch throws from the `build*` / `aggregatePrices` call. Never ship the access token to a browser.
+`endpoint` is one base URL or a list tried in order (5 s each); it defaults to Pyth's three Lazer hosts. Each request carries exactly one feed id, with the properties in the exported `LAZER_PROPERTIES`, so a proxy can accept one supported id per request and set the channel and properties itself.
+
+Lazer is fail-soft. Without `pythLazer`, or when a feed's update cannot be fetched, the SDK leaves that feed out and still feeds every other source, including the on-chain Pyth price object; nothing throws. Whether a price results is decided on chain: once the Lazer rule carries aggregator weight, a transaction without the Lazer feed aborts `EMissingPriceSource`. Never ship the access token to a browser.
 
 ## Best Practices
 

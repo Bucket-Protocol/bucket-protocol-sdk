@@ -2,12 +2,22 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { LAZER_CONFIG } from '../../../src/consts/lazer.js';
 import { SUPRA_CONFIG } from '../../../src/consts/supra.js';
-import { fetchPythLazerUpdate, PYTH_LAZER_PROPERTIES } from '../../../src/utils/pythLazer.js';
+import {
+  DEFAULT_LAZER_ENDPOINTS,
+  fetchPythLazerUpdate,
+  lazerUpdateFromResponse,
+} from '../../../src/utils/pythLazer.js';
 
-const request = { feedIds: [1, 11], channel: 'fixed_rate@1000ms', properties: PYTH_LAZER_PROPERTIES };
+const channel = 'fixed_rate@1000ms';
+const ok = (data: unknown) => new Response(JSON.stringify({ leEcdsa: { encoding: 'hex', data } }));
 
-function stubFetch(response: Response) {
-  const spy = vi.fn<[string, RequestInit], Promise<Response>>(async () => response);
+function stubFetch(...responses: (Response | Error)[]) {
+  const spy = vi.fn<[string, RequestInit], Promise<Response>>(async () => {
+    const next = responses.shift();
+    if (!next) throw new Error('unexpected fetch');
+    if (next instanceof Error) throw next;
+    return next;
+  });
   vi.stubGlobal('fetch', spy);
   return spy;
 }
@@ -18,47 +28,78 @@ afterEach(() => {
 
 describe('unit/fetchPythLazerUpdate', () => {
   it('posts the request the on-chain rule needs and decodes the hex update', async () => {
-    const spy = stubFetch(new Response(JSON.stringify({ leEcdsa: { encoding: 'hex', data: '00ff10' } })));
+    const spy = stubFetch(ok('00ff10'));
 
-    const bytes = await fetchPythLazerUpdate({ endpoint: 'https://lazer.example', apiKey: 'token', request });
+    const bytes = await fetchPythLazerUpdate({
+      feedId: 11,
+      channel,
+      apiKey: 'token',
+      endpoint: 'https://lazer.example',
+    });
 
-    expect([...bytes]).toEqual([0x00, 0xff, 0x10]);
+    expect([...bytes!]).toEqual([0x00, 0xff, 0x10]);
     const [url, init] = spy.mock.calls[0]!;
     expect(url).toBe('https://lazer.example/v1/latest_price');
     expect(init.method).toBe('POST');
     expect(init.headers).toEqual({ 'Content-Type': 'application/json', Authorization: 'Bearer token' });
+    expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(JSON.parse(init.body as string)).toEqual({
-      priceFeedIds: [1, 11],
+      priceFeedIds: [11],
       properties: ['price', 'exponent', 'confidence', 'feedUpdateTimestamp'],
       formats: ['leEcdsa'],
       jsonBinaryEncoding: 'hex',
-      channel: 'fixed_rate@1000ms',
+      channel,
     });
   });
 
   it('sends no Authorization header without a token, for a proxy that adds its own', async () => {
-    const spy = stubFetch(new Response(JSON.stringify({ leEcdsa: { data: 'ab' } })));
+    const spy = stubFetch(ok('ab'));
 
-    await fetchPythLazerUpdate({ endpoint: 'https://proxy.example/', request });
+    await fetchPythLazerUpdate({ feedId: 7, channel, endpoint: 'https://proxy.example/lazer/' });
 
     expect(spy.mock.calls[0]![1].headers).toEqual({ 'Content-Type': 'application/json' });
-    expect(spy.mock.calls[0]![0]).toBe('https://proxy.example/v1/latest_price');
+    expect(spy.mock.calls[0]![0]).toBe('https://proxy.example/lazer/v1/latest_price');
   });
 
-  it('throws with the status and body on a rejected request', async () => {
-    stubFetch(new Response('Feeds do not support channel', { status: 400 }));
+  it("defaults to Pyth's hosts and falls through them in order", async () => {
+    const spy = stubFetch(new Response('down', { status: 503 }), new TypeError('network down'), ok('0x0a'));
 
-    await expect(fetchPythLazerUpdate({ endpoint: 'https://lazer.example', request })).rejects.toThrow(
-      'Pyth Lazer update fetch failed: 400 Feeds do not support channel',
+    const bytes = await fetchPythLazerUpdate({ feedId: 1, channel, apiKey: 'token' });
+
+    expect([...bytes!]).toEqual([0x0a]);
+    expect(spy.mock.calls.map(([url]) => url)).toEqual(
+      DEFAULT_LAZER_ENDPOINTS.map((endpoint) => `${endpoint}/v1/latest_price`),
     );
   });
 
-  it('throws when the response carries no update', async () => {
-    stubFetch(new Response(JSON.stringify({ parsed: {} })));
+  it('treats a 200 without a signed update as a failure and moves on', async () => {
+    const spy = stubFetch(new Response(JSON.stringify({ parsed: {} })), ok('beef'));
 
-    await expect(fetchPythLazerUpdate({ endpoint: 'https://lazer.example', request })).rejects.toThrow(
-      'no leEcdsa update data',
-    );
+    const bytes = await fetchPythLazerUpdate({
+      feedId: 1,
+      channel,
+      endpoint: ['https://a.example', 'https://b.example'],
+    });
+
+    expect([...bytes!]).toEqual([0xbe, 0xef]);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns null, without throwing, when every endpoint fails', async () => {
+    stubFetch(new Response('unauthorized', { status: 401 }), new Error('timeout'), new Response('not json'));
+
+    await expect(fetchPythLazerUpdate({ feedId: 1, channel })).resolves.toBeNull();
+  });
+});
+
+describe('unit/lazerUpdateFromResponse', () => {
+  it('rejects anything that is not well-formed hex', () => {
+    expect(lazerUpdateFromResponse(null)).toBeNull();
+    expect(lazerUpdateFromResponse({ leEcdsa: {} })).toBeNull();
+    expect(lazerUpdateFromResponse({ leEcdsa: { data: '' } })).toBeNull();
+    expect(lazerUpdateFromResponse({ leEcdsa: { data: 'abc' } })).toBeNull();
+    expect(lazerUpdateFromResponse({ leEcdsa: { data: 'zz' } })).toBeNull();
+    expect(lazerUpdateFromResponse({ leEcdsa: { data: 42 } })).toBeNull();
   });
 });
 

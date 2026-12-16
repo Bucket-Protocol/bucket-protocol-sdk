@@ -1,78 +1,106 @@
 import { fromHex } from '@mysten/sui/utils';
 
 /**
- * What `pyth_lazer_rule::feed` reads from each feed. `price` and `exponent` are
- * always required; `confidence` and `feedUpdateTimestamp` are required by the
- * rule's defaults, and a feed missing either one abstains on-chain.
+ * Pyth's Lazer hosts, tried in order. Each serves the same signed data. Override
+ * with `pythLazer.endpoint` to go through your own proxy.
  */
-export const PYTH_LAZER_PROPERTIES = ['price', 'exponent', 'confidence', 'feedUpdateTimestamp'] as const;
+export const DEFAULT_LAZER_ENDPOINTS: readonly string[] = Object.freeze([
+  'https://pyth-lazer-0.dourolabs.app',
+  'https://pyth-lazer-1.dourolabs.app',
+  'https://pyth-lazer-2.dourolabs.app',
+]);
 
-export type PythLazerUpdateRequest = {
-  /** Lazer feed ids to include, deduplicated and ascending. */
-  feedIds: number[];
-  /** Lazer channel, e.g. `fixed_rate@1000ms`. */
-  channel: string;
-  /** Properties the on-chain rule reads; request all of them. */
-  properties: readonly string[];
-};
+/** How long one endpoint gets before the next is tried. */
+export const LAZER_FETCH_TIMEOUT_MS = 5_000;
 
 /**
- * How the client obtains Lazer updates. Passing this object at all is what turns
+ * What `pyth_lazer_rule::feed` reads from a feed. `price` and `exponent` are
+ * always required; `confidence` and `feedUpdateTimestamp` are required by the
+ * rule's defaults, and a feed missing either one abstains on-chain. A proxy
+ * should import this list, not copy it.
+ */
+export const LAZER_PROPERTIES: readonly string[] = Object.freeze([
+  'price',
+  'exponent',
+  'confidence',
+  'feedUpdateTimestamp',
+]);
+
+/**
+ * How the client reaches Pyth Lazer. Passing this object at all is what turns
  * the Lazer feed on.
  */
 export type PythLazerOptions = {
   /** Pyth Pro access token, sent as `Authorization: Bearer …`. Keep it server-side. */
   apiKey?: string;
   /**
-   * Base URL serving `POST /v1/latest_price`. Defaults to Pyth's own; point it at
-   * your backend to keep the token out of a browser.
+   * Base URL, or several tried in order, serving `POST /v1/latest_price`.
+   * Defaults to Pyth's own hosts. In a browser, point it at your backend, which
+   * adds the token: no `Authorization` header is sent when `apiKey` is unset.
    */
-  endpoint?: string;
-  /** Overrides the default channel. Every requested feed must publish on it. */
-  channel?: string;
-  /**
-   * Full replacement for the HTTP call: return the raw `leEcdsa` update bytes for
-   * the request. `apiKey` and `endpoint` are ignored when this is set.
-   */
-  fetchUpdate?: (request: PythLazerUpdateRequest) => Promise<Uint8Array>;
+  endpoint?: string | readonly string[];
 };
 
+const HEX = /^(?:[0-9a-f]{2})+$/i;
+
 /**
- * Fetch one signed `leEcdsa` update covering `feedIds` from the Lazer HTTP API.
- * The bytes are what `pyth_lazer::parse_and_verify_le_ecdsa_update_v2` takes.
+ * The signed `leEcdsa` bytes in a `/v1/latest_price` response body, or `null`
+ * when it carries none.
+ */
+export function lazerUpdateFromResponse(body: unknown): Uint8Array | null {
+  const data = (body as { leEcdsa?: { data?: unknown } } | null)?.leEcdsa?.data;
+  if (typeof data !== 'string') return null;
+  const hex = data.startsWith('0x') ? data.slice(2) : data;
+  return HEX.test(hex) ? fromHex(hex) : null;
+}
+
+/**
+ * Fetch one signed `leEcdsa` update for `feedId`: the bytes
+ * `pyth_lazer::parse_and_verify_le_ecdsa_update_v2` takes.
+ *
+ * One feed per request, because Lazer rejects a whole request when any feed in
+ * it cannot be served, and one coin type's outage should not blank the others.
+ *
+ * Never throws. Every endpoint failing (no token, a timeout, an outage) returns
+ * `null`, and the caller leaves Lazer out of the transaction; whether the other
+ * sources still make a price is decided on chain.
  */
 export async function fetchPythLazerUpdate({
-  endpoint,
+  feedId,
+  channel,
   apiKey,
-  request,
+  endpoint = DEFAULT_LAZER_ENDPOINTS,
 }: {
-  endpoint: string;
+  feedId: number;
+  channel: string;
   apiKey?: string;
-  request: PythLazerUpdateRequest;
-}): Promise<Uint8Array> {
-  const url = `${endpoint.replace(/\/+$/, '')}/v1/latest_price`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    },
-    body: JSON.stringify({
-      priceFeedIds: request.feedIds,
-      properties: request.properties,
-      formats: ['leEcdsa'],
-      jsonBinaryEncoding: 'hex',
-      channel: request.channel,
-    }),
+  endpoint?: string | readonly string[];
+}): Promise<Uint8Array | null> {
+  const endpoints = (typeof endpoint === 'string' ? [endpoint] : endpoint).map((e) => e.replace(/\/+$/, ''));
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const body = JSON.stringify({
+    priceFeedIds: [feedId],
+    properties: LAZER_PROPERTIES,
+    formats: ['leEcdsa'],
+    jsonBinaryEncoding: 'hex',
+    channel,
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Pyth Lazer update fetch failed: ${res.status}${body ? ` ${body.slice(0, 200)}` : ''}`);
+
+  for (const base of endpoints) {
+    try {
+      const res = await fetch(`${base}/v1/latest_price`, {
+        method: 'POST',
+        headers,
+        body,
+        signal: AbortSignal.timeout(LAZER_FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) continue;
+      const update = lazerUpdateFromResponse(await res.json());
+      if (update) return update;
+    } catch {
+      // Next endpoint.
+    }
   }
-  const json = (await res.json()) as { leEcdsa?: { data?: unknown } };
-  const hex = json.leEcdsa?.data;
-  if (typeof hex !== 'string' || hex.length === 0) {
-    throw new Error('Pyth Lazer returned no leEcdsa update data');
-  }
-  return fromHex(hex);
+  return null;
 }
