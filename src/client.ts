@@ -38,7 +38,6 @@ import {
 import { queryAllConfig } from '@/utils/bucketConfig.js';
 import { convertOnchainConfig, enrichSharedObjectRefs } from '@/utils/configAdapter.js';
 import { coinWithBalance, destroyZeroCoin, getZeroCoin } from '@/utils/index.js';
-import { PythCache, resolvePythPriceInfoObjectIds } from '@/utils/pyth.js';
 import { fetchPythLazerUpdate, PythLazerOptions } from '@/utils/pythLazer.js';
 
 import { VaultRewarder } from '@/_generated/bucket_v2_borrow_incentive/borrow_incentive.js';
@@ -86,7 +85,6 @@ export class BucketClient {
   private configLoadingPromise?: Promise<void>;
   private suiClient: SuiGrpcClient;
   private network: Network;
-  private pythCache = new PythCache();
   private pythLazer?: PythLazerOptions;
   /** The verified Lazer `Update`s already in a transaction, by feed id. */
   private lazerUpdateCache = new WeakMap<Transaction, Map<number, TransactionArgument>>();
@@ -241,7 +239,7 @@ export class BucketClient {
   }
 
   /**
-   * @description Get all Oracle coin types that have a valid Pyth price (basic or derivative with priceable underlying).
+   * @description Get all Oracle coin types that can be priced: a basic aggregator, or a derivative with a priceable underlying.
    */
   async getAllOracleCoinTypes(): Promise<string[]> {
     const config = await this.getConfig();
@@ -1093,9 +1091,8 @@ export class BucketClient {
    * network, or none of the coin types has a Lazer feed.
    *
    * Fail-soft: a feed whose update cannot be fetched is simply absent from the
-   * result, and its coin types are priced from their other sources (`pyth_rule`
-   * reading the on-chain price object, Supra). Whether that still makes a price
-   * is decided on chain.
+   * result, and its coin types are priced from their other sources (Supra, the
+   * LST rules). Whether that still makes a price is decided on chain.
    *
    * All fetches finish before the first command is added. An update already
    * verified in `tx` is reused, so coin types sharing a feed (the BTC wrappers)
@@ -1167,11 +1164,11 @@ export class BucketClient {
    * @description Contribute a liquid staking token's derived price to a
    * collector, where the coin type is an LST. No-op otherwise.
    *
-   * These coin types are unusual in carrying *two* rules: Pyth feeds the same
-   * collector, and this adds `LST/USD = SUI/USD × (SUI per LST)` read live from
-   * the staking protocol's own state. That is why this sits alongside
-   * `pyth_rule::feed` rather than in `getDerivativePrice`, which models a coin
-   * type priced by one derivative rule and nothing else.
+   * An LST is a basic aggregator with a rule of its own:
+   * `LST/USD = SUI/USD × (SUI per LST)`, read live from the staking protocol's
+   * state. It is fed here, next to the direct sources, rather than in
+   * `getDerivativePrice`, because the on-chain config lists these coin types as
+   * basic and not as derivatives.
    *
    * `priceResults` must already contain the aggregated SUI price — callers get
    * that by building every non-LST collector first. Throws rather than emitting a
@@ -1197,26 +1194,6 @@ export class BucketClient {
       target: `${rule.packageId}::${rule.module}::feed`,
       arguments: [collector, underlying, ...rule.stateObjects.map((ref) => tx.sharedObjectRef(ref))],
     });
-  }
-
-  /**
-   * @description Resolve the `PriceInfoObject` backing each feed, to be read as it
-   * stands on chain. The SDK does not push a Pyth price update of its own.
-   *
-   * The freshness decision lives on-chain. `pyth_rule::feed` reads the object with
-   * `get_price_unsafe` and hands the aggregator `option::none()` when the reading is
-   * older than that coin type's tolerance, so a stale price is never collected;
-   * `aggregate` then aborts `ERiskyPrice` unless the surviving sources clear the
-   * weight threshold. A coin type therefore prices only while its Pyth object is
-   * kept within tolerance by other transactions, or while its other sources carry
-   * enough weight on their own.
-   *
-   * Feeding the rule is not optional: `remove_outliers` aborts `EMissingPriceSource`
-   * unless every rule carrying weight was collected in this PTB, and abstaining
-   * counts as collected while omitting the call does not.
-   */
-  private async resolvePythFeedInputs(config: ConfigType, pythPriceIds: string[]): Promise<string[]> {
-    return resolvePythPriceInfoObjectIds(this.suiClient, config.PYTH_STATE_ID, pythPriceIds, this.pythCache);
   }
 
   /**
@@ -1247,16 +1224,16 @@ export class BucketClient {
       buildCoinTypes.push(underlyingCoinType);
     }
 
-    const pythPriceIds: string[] = [];
+    // `Pyth` is the on-chain config's name for a basic aggregator, one priced by
+    // direct sources and not derived from another coin type. `pyth_rule` itself
+    // is no longer fed: it abstained on every coin type and carries no weight.
     for (const coinType of buildCoinTypes) {
       const aggregator = await this.getAggregatorObjectInfo({ coinType });
 
       if (!('Pyth' in aggregator) || !aggregator.Pyth) {
         throw new Error(`${coinType} has no basic price`);
       }
-      pythPriceIds.push(aggregator.Pyth.pythPriceId);
     }
-    const priceInfoObjIds = await this.resolvePythFeedInputs(config, pythPriceIds);
     const lazerUpdates = await this.lazerUpdates(tx, buildCoinTypes);
 
     // Build every non-LST collector first, then the LST ones, and return in the
@@ -1273,17 +1250,6 @@ export class BucketClient {
       const agg = 'Pyth' in aggInfo ? aggInfo.Pyth : aggInfo.DerivativeInfo;
       if (!agg) throw new Error(`${coinType} has no aggregator info`);
 
-      tx.moveCall({
-        target: `${config.PYTH_RULE_PACKAGE_ID}::pyth_rule::feed`,
-        typeArguments: [coinType],
-        arguments: [
-          collector,
-          tx.sharedObjectRef(config.PYTH_RULE_CONFIG_OBJ),
-          tx.object.clock(),
-          tx.object(config.PYTH_STATE_ID),
-          tx.object(priceInfoObjIds[index]!),
-        ],
-      });
       this.feedSupraPrice(tx, { coinType, collector });
       this.feedLazerPrice(tx, { coinType, collector, updates: lazerUpdates });
       this.feedLstPrice(tx, { coinType, collector, priceResults: byCoinType });
