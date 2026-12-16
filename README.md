@@ -796,6 +796,30 @@ const accountRequest = await client.newAccountRequest(tx, {
 
 The SDK integrates with Pyth Network for price feeds without requiring the Pyth SDK. Methods that use `aggregatePrices()` (e.g. `getOraclePrices`, `buildManagePositionTransaction` with borrow/withdraw, `buildPSMSwapInTransaction`, `buildPSMSwapOutTransaction`) read each coin type's Pyth price object as it stands on chain; the SDK does not call Hermes or push a Pyth price update. A reading older than the on-chain tolerance is ignored, and the transaction aborts `ERiskyPrice` when the remaining price sources do not clear the aggregator's weight threshold.
 
+### Pyth Lazer
+
+Pyth Lazer (Pyth Pro) is a second Pyth source, and the only one that needs data from off chain: a signed update fetched from Pyth's API with an access token. Pass `pythLazer` to turn it on; the SDK then fetches one update per transaction, verifies it on chain and feeds it for every coin type that has a Lazer feed.
+
+```typescript
+// Server side: the token stays in your process
+const client = await BucketClient.initialize({
+  pythLazer: { apiKey: process.env.PYTH_LAZER_TOKEN },
+});
+
+// Browser: point at your own backend, which adds the token and forwards
+// POST /v1/latest_price to Pyth
+const client = await BucketClient.initialize({
+  pythLazer: { endpoint: 'https://your-backend.example/pyth-lazer' },
+});
+
+// Or supply the update bytes yourself (a cache, a websocket subscription)
+const client = await BucketClient.initialize({
+  pythLazer: { fetchUpdate: async ({ feedIds, channel, properties }) => getLeEcdsaUpdate(feedIds) },
+});
+```
+
+Without `pythLazer` the SDK adds no Lazer call. That is fine only while the Lazer rule carries no aggregator weight: once it does, every transaction that prices a Lazer-covered coin type aborts `EMissingPriceSource` unless the client is configured. A failed update fetch throws from the `build*` / `aggregatePrices` call. Never ship the access token to a browser.
+
 ## Best Practices
 
 1. **Set Appropriate Slippage Protection**: Lending operations may be affected by price volatility
@@ -830,6 +854,7 @@ const client = await BucketClient.initialize({
   configObjectId,  // Optional: override entry config object ID
   config,          // Optional: pre-built config (skips chain fetch)
   configOverrides, // Optional: e.g. { PYTH_STATE_ID: '0x...' }
+  pythLazer,       // Optional: turns on the Pyth Lazer price source (see below)
 });
 ```
 
@@ -844,6 +869,7 @@ const client = new BucketClient({
   configObjectId?: string;
   config?: ConfigType;      // Optional: pre-built config
   configOverrides?: Partial<ConfigType>;
+  pythLazer?: PythLazerOptions;
 });
 // Use await client.getConfig() before calling config-dependent methods
 ```

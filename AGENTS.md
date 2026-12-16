@@ -49,7 +49,7 @@ This is a TypeScript SDK for [Bucket Protocol](https://bucketprotocol.io), a CDP
 - **`src/client.ts`** — `BucketClient` class; all public SDK methods live here (queries + PTB builders). Use `BucketClient.initialize()` to fetch config from chain; or pass `config` to the constructor for custom/config-override usage.
 - **`src/consts/`** — static constants:
   - `entry.ts` — `ENTRY_CONFIG_ID` per network (mainnet/testnet); entry point to fetch on-chain config
-  - `supra.ts`, `lst.ts` — second price sources (`supra_rule`, the LST rules) that the on-chain config cannot describe, so the SDK carries them; each file's header states its safety rules (below)
+  - `supra.ts`, `lst.ts`, `lazer.ts` — second price sources (`supra_rule`, the LST rules, `pyth_lazer_rule`) that the on-chain config cannot describe, so the SDK carries them; each file's header states its safety rules (below)
 - **`src/types/`** — TypeScript types; `config.ts` defines `ConfigType`, `AggregatorObjectInfo`, `VaultObjectInfo`, etc.
 - **`src/utils/`**
   - `bucketConfig.ts` — `queryAllConfig()` fetches on-chain Config and sub-objects (aggregator, vault, saving pool, PSM)
@@ -57,6 +57,7 @@ This is a TypeScript SDK for [Bucket Protocol](https://bucketprotocol.io), a CDP
   - `transaction.ts` — helpers: `coinWithBalance` (lazy coin resolver intent), `getZeroCoin`, `destroyZeroCoin`, `getCoinsOfType`
   - `resolvers.ts` — `resolveCoinBalance` intent resolver; handles merging/splitting user coins when a transaction is built
   - `pyth.ts` — Pyth price feed helpers; `resolvePythPriceInfoObjectIds` (on-chain `PriceInfoObject` lookup; no Hermes, no price update)
+  - `pythLazer.ts` — `PythLazerOptions` and `fetchPythLazerUpdate`, the one off-chain fetch in the SDK (a signed Lazer update, Bearer token)
 - **`src/_generated/`** — Move struct deserializers for: `bucket_v2_borrow_incentive`, `bucket_v2_cdp`, `bucket_v2_flash`, `bucket_v2_framework`, `bucket_v2_psm`, `bucket_v2_saving`, `bucket_v2_saving_incentive`, `bucket_onchain_config`. Generated code (each file carries a do-not-edit banner); regenerate rather than edit by hand.
 
 ### Key Design Patterns
@@ -67,7 +68,7 @@ This is a TypeScript SDK for [Bucket Protocol](https://bucketprotocol.io), a CDP
 
 **Price aggregation:** `aggregatePrices(tx, { coinTypes })` feeds each coin type's Pyth price object as it stands on chain (the SDK pushes no Pyth update; a stale reading abstains on-chain), plus the Supra and LST feeds for coin types that have them. Derivative coin types (`DerivativeKind` in `src/types/config.ts`) take their price from an underlying asset rather than a direct feed, with the rule objects read from the on-chain price config.
 
-**Price-source lists are a safety boundary.** `supra_rule::feed` aborts `EUnsupportedCoinType` for a coin type with no pair id on chain, so the coin types in `src/consts/supra.ts` must stay a subset of what is configured on chain; adding one early reverts every PTB that prices it. An LST rule's `feed` needs the aggregated SUI price earlier in the same PTB, which `aggregatePrices` arranges for every caller. Read the header of `supra.ts` / `lst.ts` before changing either list.
+**Price-source lists are a safety boundary.** `supra_rule::feed` aborts `EUnsupportedCoinType` for a coin type with no pair id on chain, so the coin types in `src/consts/supra.ts` must stay a subset of what is configured on chain; adding one early reverts every PTB that prices it. An LST rule's `feed` needs the aggregated SUI price earlier in the same PTB, which `aggregatePrices` arranges for every caller. `pyth_lazer_rule::feed` aborts the same way for a coin type with no feed id on chain, and its ids in `src/consts/lazer.ts` must equal the on-chain ones because the update is requested by id. Lazer is fed only when the client has `pythLazer` options, since it needs a signed update fetched with an access token; a client without them emits no Lazer call, which aborts `EMissingPriceSource` once the rule carries weight. Read the header of `supra.ts` / `lst.ts` / `lazer.ts` before changing any of the lists.
 
 **On-chain config:** Config (package IDs, vault/aggregator/PSM refs) is fetched from chain via `queryAllConfig()` and converted to `ConfigType` by `convertOnchainConfig()`. Use `BucketClient.initialize({ network })` for the default flow.
 

@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BucketClient } from '../../src/client.js';
 import type { AggregatorObjectInfo, ConfigType, SharedObjectRef } from '../../src/types/index.js';
 import * as pyth from '../../src/utils/pyth.js';
+import type { PythLazerOptions, PythLazerUpdateRequest } from '../../src/utils/pythLazer.js';
 
 const SUI = normalizeStructTag('0x2::sui::SUI');
 const HASUI = normalizeStructTag('0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI');
@@ -145,11 +146,12 @@ function pythFeedObjectId(tx: Transaction, coinType: string): string | undefined
   return input?.$kind === 'UnresolvedObject' ? input.UnresolvedObject.objectId : undefined;
 }
 
-function makeClient() {
+function makeClient(pythLazer?: PythLazerOptions) {
   return new BucketClient({
     suiClient: asSuiClient({}),
     network: 'mainnet',
     config: priceConfig(),
+    pythLazer,
   });
 }
 
@@ -303,6 +305,158 @@ describe('unit/aggregateBasicPrices Pyth read', () => {
       'not found; create it first',
     );
     expect(tx.getData().commands).toHaveLength(0);
+  });
+});
+
+/**
+ * Lazer is the one source that needs off-chain data: a signed update, verified
+ * once per PTB, then read by `pyth_lazer_rule::feed<T>` per coin type. It is fed
+ * only when the client was given `pythLazer` options.
+ */
+describe('unit/aggregateBasicPrices Pyth Lazer', () => {
+  const UPDATE_BYTES = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+  const fetcher = () => vi.fn<[PythLazerUpdateRequest], Promise<Uint8Array>>(async () => UPDATE_BYTES);
+  const feedIndex = (tx: Transaction, coinType: string) =>
+    moveCalls(tx).findIndex(
+      (call) => call.target === 'pyth_lazer_rule::feed' && normalizeStructTag(call.typeArguments[0] ?? '') === coinType,
+    );
+  const verifyIndexes = (tx: Transaction) =>
+    moveCalls(tx).flatMap((call, index) =>
+      call.target === 'pyth_lazer::parse_and_verify_le_ecdsa_update_v2' ? [index] : [],
+    );
+
+  it('adds no Lazer call without pythLazer options', async () => {
+    const tx = new Transaction();
+    await makeClient().aggregateBasicPrices(tx, { coinTypes: [SUI, USDC] });
+
+    const targets = moveCalls(tx).map((call) => call.target);
+    expect(targets).not.toContain('pyth_lazer::parse_and_verify_le_ecdsa_update_v2');
+    expect(targets).not.toContain('pyth_lazer_rule::feed');
+  });
+
+  it('verifies one update and feeds it to every coin type with a Lazer feed', async () => {
+    const fetchUpdate = fetcher();
+    const tx = new Transaction();
+    await makeClient({ fetchUpdate }).aggregateBasicPrices(tx, { coinTypes: [USDC, SUI] });
+
+    expect(fetchUpdate).toHaveBeenCalledTimes(1);
+    // SUI is 11 and USDC 7 on chain; the request is deduplicated and ascending.
+    expect(fetchUpdate.mock.calls[0]![0]).toEqual({
+      feedIds: [7, 11],
+      channel: 'fixed_rate@1000ms',
+      properties: ['price', 'exponent', 'confidence', 'feedUpdateTimestamp'],
+    });
+
+    expect(verifyIndexes(tx)).toEqual([0]);
+    for (const coinType of [SUI, USDC]) {
+      expect(feedIndex(tx, coinType)).toBeGreaterThan(0);
+      expect(feedIndex(tx, coinType)).toBeLessThan(aggregateIndex(tx, coinType));
+    }
+  });
+
+  it('passes the fetched bytes to the verifier and its result to feed', async () => {
+    const tx = new Transaction();
+    await makeClient({ fetchUpdate: fetcher() }).aggregateBasicPrices(tx, { coinTypes: [USDC] });
+
+    const data = tx.getData();
+    const verify = data.commands[0];
+    if (verify?.$kind !== 'MoveCall') throw new Error('expected the verify call first');
+    const bytesArg = verify.MoveCall.arguments.at(-1);
+    if (bytesArg?.$kind !== 'Input') throw new Error('expected a pure input');
+    const input = data.inputs[bytesArg.Input];
+    // vector<u8> BCS: a ULEB length byte, then the bytes.
+    expect(input?.$kind === 'Pure' ? input.Pure.bytes : undefined).toBe(
+      Buffer.from([UPDATE_BYTES.length, ...UPDATE_BYTES]).toString('base64'),
+    );
+
+    const feed = data.commands.find(
+      (command) => command.$kind === 'MoveCall' && command.MoveCall.module === 'pyth_lazer_rule',
+    );
+    if (feed?.$kind !== 'MoveCall') throw new Error('expected a pyth_lazer_rule::feed call');
+    expect(feed.MoveCall.arguments.at(-1)).toMatchObject({ $kind: 'Result', Result: 0 });
+  });
+
+  it('skips coin types with no Lazer feed, and asks for nothing when none has one', async () => {
+    const fetchUpdate = fetcher();
+    const client = makeClient({ fetchUpdate });
+
+    const tx = new Transaction();
+    await client.aggregateBasicPrices(tx, { coinTypes: [HASUI] });
+    // haSUI has no feed id on chain; the SUI its rule pulls in does.
+    expect(fetchUpdate.mock.calls[0]![0].feedIds).toEqual([11]);
+    expect(feedIndex(tx, HASUI)).toBe(-1);
+    expect(feedIndex(tx, SUI)).toBeGreaterThan(0);
+  });
+
+  it('reuses the verified update for a later call on the same transaction', async () => {
+    const fetchUpdate = fetcher();
+    const client = makeClient({ fetchUpdate });
+    const tx = new Transaction();
+
+    await client.aggregateBasicPrices(tx, { coinTypes: [SUI, USDC] });
+    await client.aggregateBasicPrices(tx, { coinTypes: [USDC] });
+
+    expect(fetchUpdate).toHaveBeenCalledTimes(1);
+    expect(verifyIndexes(tx)).toHaveLength(1);
+    expect(moveCalls(tx).filter((call) => call.target === 'pyth_lazer_rule::feed')).toHaveLength(3);
+  });
+
+  it('verifies again when a later call needs a feed the first update lacks', async () => {
+    const fetchUpdate = fetcher();
+    const client = makeClient({ fetchUpdate });
+    const tx = new Transaction();
+
+    await client.aggregateBasicPrices(tx, { coinTypes: [USDC] });
+    await client.aggregateBasicPrices(tx, { coinTypes: [SUI] });
+
+    expect(fetchUpdate).toHaveBeenCalledTimes(2);
+    expect(verifyIndexes(tx)).toHaveLength(2);
+  });
+
+  it('does not share an update across transactions', async () => {
+    const fetchUpdate = fetcher();
+    const client = makeClient({ fetchUpdate });
+
+    await client.aggregateBasicPrices(new Transaction(), { coinTypes: [USDC] });
+    const tx = new Transaction();
+    await client.aggregateBasicPrices(tx, { coinTypes: [USDC] });
+
+    expect(fetchUpdate).toHaveBeenCalledTimes(2);
+    expect(verifyIndexes(tx)).toEqual([0]);
+  });
+
+  it('propagates a failed fetch and leaves the transaction untouched', async () => {
+    const fetchUpdate = vi.fn(async () => {
+      throw new Error('Pyth Lazer update fetch failed: 401');
+    });
+    const tx = new Transaction();
+
+    await expect(makeClient({ fetchUpdate }).aggregateBasicPrices(tx, { coinTypes: [USDC] })).rejects.toThrow(
+      'Pyth Lazer update fetch failed: 401',
+    );
+    expect(tx.getData().commands).toHaveLength(0);
+  });
+
+  it('uses the HTTP fetcher with the configured endpoint, token and channel', async () => {
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ leEcdsa: { data: 'deadbeef' } })));
+    vi.stubGlobal('fetch', fetchSpy);
+    const tx = new Transaction();
+
+    try {
+      await makeClient({
+        apiKey: 'token',
+        endpoint: 'https://proxy.example/lazer/',
+        channel: 'fixed_rate@200ms',
+      }).aggregateBasicPrices(tx, { coinTypes: [USDC] });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    const [url, init] = fetchSpy.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe('https://proxy.example/lazer/v1/latest_price');
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer token');
+    expect(JSON.parse(init.body as string)).toMatchObject({ priceFeedIds: [7], channel: 'fixed_rate@200ms' });
+    expect(verifyIndexes(tx)).toEqual([0]);
   });
 });
 
