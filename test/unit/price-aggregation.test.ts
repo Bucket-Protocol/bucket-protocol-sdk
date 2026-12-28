@@ -427,6 +427,36 @@ describe('unit/aggregateBasicPrices Pyth Lazer', () => {
     expect(moveCalls(tx).filter((call) => call.target === 'pyth_lazer_rule::feed')).toHaveLength(3);
   });
 
+  it('fetches and verifies a feed once when calls on one transaction overlap', async () => {
+    const spy = stubLazer();
+    const client = makeClient(lazer);
+    const tx = new Transaction();
+
+    await Promise.all([
+      client.aggregateBasicPrices(tx, { coinTypes: [SUI] }),
+      client.aggregateBasicPrices(tx, { coinTypes: [SUI, USDC] }),
+    ]);
+
+    // Both calls see SUI unverified before either fetch returns.
+    expect(requestedFeedIds(spy).sort()).toEqual([[11], [7]]);
+    expect(verifyIndexes(tx)).toHaveLength(2);
+    expect(moveCalls(tx).filter((call) => call.target === 'pyth_lazer_rule::feed')).toHaveLength(3);
+  });
+
+  it('asks again on a later call for a feed whose fetch failed', async () => {
+    const client = makeClient(lazer);
+    const tx = new Transaction();
+
+    stubLazer([7]);
+    await client.aggregateBasicPrices(tx, { coinTypes: [USDC] });
+    expect(verifyIndexes(tx)).toHaveLength(0);
+
+    const spy = stubLazer();
+    await client.aggregateBasicPrices(tx, { coinTypes: [USDC] });
+    expect(requestedFeedIds(spy)).toEqual([[7]]);
+    expect(verifyIndexes(tx)).toHaveLength(1);
+  });
+
   it('does not share an update across transactions', async () => {
     const spy = stubLazer();
     const client = makeClient(lazer);
