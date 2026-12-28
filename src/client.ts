@@ -86,8 +86,14 @@ export class BucketClient {
   private suiClient: SuiGrpcClient;
   private network: Network;
   private pythLazer?: PythLazerOptions;
-  /** The verified Lazer `Update`s already in a transaction, by feed id. */
-  private lazerUpdateCache = new WeakMap<Transaction, Map<number, TransactionArgument>>();
+  /**
+   * Per transaction, by feed id: the verified Lazer `Update`s already in it, and
+   * the fetches still in flight for it.
+   */
+  private lazerUpdateCache = new WeakMap<
+    Transaction,
+    { verified: Map<number, TransactionArgument>; fetching: Map<number, Promise<Uint8Array | null>> }
+  >();
 
   /**
    * @description Creates a BucketClient with config fetched from on-chain.
@@ -1096,16 +1102,20 @@ export class BucketClient {
    *
    * All fetches finish before the first command is added. An update already
    * verified in `tx` is reused, so coin types sharing a feed (the BTC wrappers)
-   * and repeated calls on one transaction cost one verify per feed.
+   * and repeated calls on one transaction cost one verify per feed. Calls that
+   * overlap on one transaction share the fetch too: each sees the feed unverified
+   * before the other's fetch returns, so the request is kept while it is in
+   * flight and the verified map is read again before a verify is added.
    */
   private async lazerUpdates(tx: Transaction, coinTypes: string[]): Promise<Map<number, TransactionArgument>> {
     const lazer = getLazerConfig(this.network);
     if (!lazer || !this.pythLazer) return new Map();
-    let verified = this.lazerUpdateCache.get(tx);
-    if (!verified) {
-      verified = new Map();
-      this.lazerUpdateCache.set(tx, verified);
+    let cache = this.lazerUpdateCache.get(tx);
+    if (!cache) {
+      cache = { verified: new Map(), fetching: new Map() };
+      this.lazerUpdateCache.set(tx, cache);
     }
+    const { verified, fetching } = cache;
     const missing = [
       ...new Set(
         coinTypes
@@ -1116,11 +1126,21 @@ export class BucketClient {
 
     const { apiKey, endpoint } = this.pythLazer;
     const fetched = await Promise.all(
-      missing.map((feedId) => fetchPythLazerUpdate({ feedId, channel: lazer.channel, apiKey, endpoint })),
+      missing.map((feedId) => {
+        let request = fetching.get(feedId);
+        if (!request) {
+          // Dropped once settled, so a feed that failed is asked for again next call.
+          request = fetchPythLazerUpdate({ feedId, channel: lazer.channel, apiKey, endpoint }).finally(() =>
+            fetching.delete(feedId),
+          );
+          fetching.set(feedId, request);
+        }
+        return request;
+      }),
     );
     missing.forEach((feedId, i) => {
       const bytes = fetched[i];
-      if (!bytes) return;
+      if (!bytes || verified.has(feedId)) return;
       verified.set(
         feedId,
         tx.moveCall({
