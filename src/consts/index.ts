@@ -1,6 +1,7 @@
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 
 export * from './entry.js';
+export * from './lazer.js';
 export * from './lst.js';
 export * from './supra.js';
 
