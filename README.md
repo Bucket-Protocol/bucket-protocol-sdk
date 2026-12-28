@@ -104,6 +104,17 @@ const result = await client.getSuiClient().signAndExecuteTransaction({
 });
 ```
 
+**Post-quantum (ML-DSA-65) accounts:** the SDK only builds transactions, so any signature scheme Sui accepts works as the sender. To sign with an ML-DSA-65 key, install `@mysten/sui` >= 2.36.0 and swap the keypair; nothing else changes:
+
+```typescript
+import { MLDSA65Keypair } from '@mysten/sui/keypairs/mldsa65';
+
+const keypair = MLDSA65Keypair.deriveKeypair('your mnemonic');
+tx.setSender(keypair.getPublicKey().toSuiAddress());
+```
+
+An ML-DSA-65 key has a different address from an Ed25519 key derived from the same mnemonic, so existing positions and savings stay with the old address until you move them or set up an address alias. Read Sui's [post-quantum signatures guide](https://docs.sui.io/develop/transactions/transaction-auth/post-quantum-signatures) and test key storage and recovery before moving funds.
+
 **Repay debt and withdraw collateral:**
 
 ```typescript
@@ -792,9 +803,30 @@ const accountRequest = await client.newAccountRequest(tx, {
 });
 ```
 
-## Integration with Pyth Oracle
+## Price Sources
 
-The SDK integrates with Pyth Network for price feeds without requiring the Pyth SDK. Methods that use `aggregatePrices()` (e.g. `getOraclePrices`, `buildManagePositionTransaction` with borrow/withdraw, `buildPSMSwapInTransaction`, `buildPSMSwapOutTransaction`) read each coin type's Pyth price object as it stands on chain; the SDK does not call Hermes or push a Pyth price update. A reading older than the on-chain tolerance is ignored, and the transaction aborts `ERiskyPrice` when the remaining price sources do not clear the aggregator's weight threshold.
+Methods that use `aggregatePrices()` (e.g. `getOraclePrices`, `buildManagePositionTransaction` with borrow/withdraw, `buildPSMSwapInTransaction`, `buildPSMSwapOutTransaction`) feed each coin type's price sources to its on-chain aggregator: Supra's push oracle, the liquid-staking rules (SUI price × staking rate), and Pyth Lazer. The Pyth pull oracle (`pyth_rule`) is no longer fed. A source that has no fresh price abstains, and the transaction aborts `ERiskyPrice` when the remaining sources do not clear the aggregator's weight threshold.
+
+### Pyth Lazer
+
+Pyth Lazer (Pyth Pro) is a second Pyth source, and the only one that needs data from off chain: a signed update per feed, fetched from Pyth's API with an access token. Pass `pythLazer` to turn it on; the SDK then fetches the update for each Lazer feed a transaction needs, verifies it on chain and feeds it.
+
+```typescript
+// Server side: the token stays in your process
+const client = await BucketClient.initialize({
+  pythLazer: { apiKey: process.env.PYTH_LAZER_TOKEN },
+});
+
+// Browser: point at your own backend, which adds the token and forwards
+// POST /v1/latest_price to Pyth. No Authorization header is sent without apiKey.
+const client = await BucketClient.initialize({
+  pythLazer: { endpoint: '/api/lazer' },
+});
+```
+
+`endpoint` is one base URL or a list tried in order (5 s each); it defaults to Pyth's three Lazer hosts. Each request carries exactly one feed id, with the properties in the exported `LAZER_PROPERTIES`, so a proxy can accept one supported id per request and set the channel and properties itself.
+
+Lazer is fail-soft. Without `pythLazer`, or when a feed's update cannot be fetched, the SDK leaves that feed out and still feeds every other source; nothing throws. Whether a price results is decided on chain: once the Lazer rule carries aggregator weight, a transaction without the Lazer feed aborts `EMissingPriceSource`. Never ship the access token to a browser.
 
 ## Best Practices
 
@@ -830,6 +862,7 @@ const client = await BucketClient.initialize({
   configObjectId,  // Optional: override entry config object ID
   config,          // Optional: pre-built config (skips chain fetch)
   configOverrides, // Optional: e.g. { PYTH_STATE_ID: '0x...' }
+  pythLazer,       // Optional: turns on the Pyth Lazer price source (see below)
 });
 ```
 
@@ -844,6 +877,7 @@ const client = new BucketClient({
   configObjectId?: string;
   config?: ConfigType;      // Optional: pre-built config
   configOverrides?: Partial<ConfigType>;
+  pythLazer?: PythLazerOptions;
 });
 // Use await client.getConfig() before calling config-dependent methods
 ```

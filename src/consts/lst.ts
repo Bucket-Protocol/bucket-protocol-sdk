@@ -9,15 +9,15 @@ import type { Network, SharedObjectRef } from '@/types/index.js';
  * live out of the staking protocol's own shared state. Like Supra, these are not
  * in the on-chain `bucket_onchain_config`: `AggregatorObjectInfo` is a fixed Move
  * enum whose `DerivativeInfo` variant means "priced *only* by a derivative rule",
- * and these coin types are not that — they keep their Pyth feed and add a second
- * source alongside it. Representing that on-chain would need a new enum variant.
+ * and the config lists these coin types as basic (`Pyth`) aggregators instead.
+ * Changing that on-chain would need a config migration.
  *
  * ## Why these coin types are not simply `DerivativeInfo`
  *
- * An sCoin or gCoin aggregator carries one rule. An LST aggregator carries Pyth
- * *and* its LST rule, so its collector needs both `pyth_rule::feed` and
- * `<lst>_rule::feed` before `aggregate`. That is a PTB shape neither
- * `aggregateBasicPrices` nor `getDerivativePrice` had.
+ * They were listed as basic aggregators carrying `pyth_rule` *and* their LST
+ * rule. `pyth_rule` is no longer fed or weighted, so the LST rule is now their
+ * only source, but the on-chain config still describes them as basic, which is
+ * why `aggregateBasicPrices` feeds them and `getDerivativePrice` does not.
  *
  * ## Ordering constraint
  *

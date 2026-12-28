@@ -58,7 +58,7 @@ describe('E2E Oracle', () => {
   );
 
   it(
-    'getOraclePrices twice with same coins exercises PythCache (second call hits cache)',
+    'getOraclePrices twice with same coins needs no object lookup the second time',
     async () => {
       const coinTypes = (await bucketClient.getAllOracleCoinTypes()).slice(0, 1);
       expect(coinTypes.length).toBeGreaterThan(0);
@@ -104,17 +104,11 @@ describe('E2E Oracle', () => {
   );
 
   /**
-   * The Pyth read end to end, with nothing mocked: the real on-chain resolver
-   * supplies the `PriceInfoObject`, `pyth_rule::feed` receives it as it stands, and
-   * the resulting PTB dry-runs successfully.
-   *
-   * Depends on mainnet's SUI price object sitting inside `pyth_rule`'s 30s tolerance,
-   * which other protocols' transactions keep it comfortably within. If it ever does
-   * go stale this aborts `ERiskyPrice` unless the remaining sources clear the weight
-   * threshold on their own.
+   * `pyth_rule` carries no weight on mainnet any more, so the SDK leaves it out. If an
+   * aggregator still weighted it, the PTB below would abort `EMissingPriceSource`.
    */
   it(
-    'prices SUI from the Pyth price object as it stands, with no price update',
+    'prices SUI without feeding pyth_rule',
     async () => {
       const tx = txWithSender();
       const priceResults = await bucketClient.aggregatePrices(tx, { coinTypes: [SUI_TYPE_ARG] });
@@ -125,14 +119,8 @@ describe('E2E Oracle', () => {
         .commands.flatMap((command) =>
           command.$kind === 'MoveCall' ? [`${command.MoveCall.module}::${command.MoveCall.function}`] : [],
         );
-      // The rule is still fed — omitting it would abort EMissingPriceSource...
-      expect(targets).toContain('pyth_rule::feed');
-      // ...and nothing a VAA update would add is there.
-      expect(targets).not.toContain('vaa::parse_and_verify');
-      expect(targets).not.toContain('pyth::update_single_price_feed');
-      expect(targets).not.toContain('pyth::create_authenticated_price_infos_using_accumulator');
+      expect(targets).not.toContain('pyth_rule::feed');
 
-      // The aggregate still resolves on-chain, which is the whole point.
       await assertDryRunSucceeds(tx);
 
       const prices = await bucketClient.getOraclePrices({ coinTypes: [SUI_TYPE_ARG] });
