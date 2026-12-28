@@ -21,7 +21,7 @@ pnpm test:e2e           # e2e tests only (mainnet RPC, 25s timeout)
 
 # Run a single test file
 pnpm vitest run test/e2e/psm.test.ts
-pnpm vitest run test/unit/utils/pyth.test.ts
+pnpm vitest run test/unit/utils/pythLazer.test.ts
 
 # Run multiple specific files
 pnpm vitest run test/e2e/psm.test.ts test/e2e/supply-pools.test.ts
@@ -56,7 +56,6 @@ This is a TypeScript SDK for [Bucket Protocol](https://bucketprotocol.io), a CDP
   - `configAdapter.ts` — `convertOnchainConfig()` maps raw on-chain JSON to `ConfigType`
   - `transaction.ts` — helpers: `coinWithBalance` (lazy coin resolver intent), `getZeroCoin`, `destroyZeroCoin`, `getCoinsOfType`
   - `resolvers.ts` — `resolveCoinBalance` intent resolver; handles merging/splitting user coins when a transaction is built
-  - `pyth.ts` — Pyth price feed helpers; `resolvePythPriceInfoObjectIds` (on-chain `PriceInfoObject` lookup; no Hermes, no price update)
   - `pythLazer.ts` — `PythLazerOptions` and `fetchPythLazerUpdate`, the one off-chain fetch in the SDK (a signed Lazer update per feed, Bearer token, host failover; returns `null` rather than throwing)
 - **`src/_generated/`** — Move struct deserializers for: `bucket_v2_borrow_incentive`, `bucket_v2_cdp`, `bucket_v2_flash`, `bucket_v2_framework`, `bucket_v2_psm`, `bucket_v2_saving`, `bucket_v2_saving_incentive`, `bucket_onchain_config`. Generated code (each file carries a do-not-edit banner); regenerate rather than edit by hand.
 
@@ -66,7 +65,7 @@ This is a TypeScript SDK for [Bucket Protocol](https://bucketprotocol.io), a CDP
 
 **`coinWithBalance` lazy resolver:** Instead of requiring callers to pass coin objects, `coinWithBalance({ type, balance })` returns a factory `(tx) => TransactionResult`. When `tx.build()` is called, `resolveCoinBalance` fetches the user's coins on-chain, merges them, and splices in a `SplitCoins` command automatically. This is the standard way to pass input coins throughout the SDK.
 
-**Price aggregation:** `aggregatePrices(tx, { coinTypes })` feeds each coin type's Pyth price object as it stands on chain (the SDK pushes no Pyth update; a stale reading abstains on-chain), plus the Supra and LST feeds for coin types that have them. Derivative coin types (`DerivativeKind` in `src/types/config.ts`) take their price from an underlying asset rather than a direct feed, with the rule objects read from the on-chain price config.
+**Price aggregation:** `aggregatePrices(tx, { coinTypes })` feeds each coin type's direct sources: Supra, its LST rule, and Pyth Lazer, for the coin types that have them. `pyth_rule` (the Pyth pull oracle) is no longer fed; it carries no aggregator weight. The on-chain config still calls a basic aggregator `Pyth` and carries a `pythPriceId`, which the SDK uses only to tell basic coin types from derivatives. Derivative coin types (`DerivativeKind` in `src/types/config.ts`) take their price from an underlying asset rather than a direct feed, with the rule objects read from the on-chain price config.
 
 **Price-source lists are a safety boundary.** `supra_rule::feed` aborts `EUnsupportedCoinType` for a coin type with no pair id on chain, so the coin types in `src/consts/supra.ts` must stay a subset of what is configured on chain; adding one early reverts every PTB that prices it. An LST rule's `feed` needs the aggregated SUI price earlier in the same PTB, which `aggregatePrices` arranges for every caller. `pyth_lazer_rule::feed` aborts the same way for a coin type with no feed id on chain, and its ids in `src/consts/lazer.ts` must equal the on-chain ones because the update is requested by id. Lazer needs a signed update fetched with an access token, so it is attempted only when the client has `pythLazer` options, and it is fail-soft: no options or a failed fetch leaves the Lazer feed out and still feeds every other source, never throws. A PTB without the Lazer feed aborts `EMissingPriceSource` once the rule carries weight. Read the header of `supra.ts` / `lst.ts` / `lazer.ts` before changing any of the lists.
 

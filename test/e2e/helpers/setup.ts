@@ -50,7 +50,7 @@ export async function ensureBucketClient(): Promise<BucketClient> {
  * PTB that prices one fails, and a batch that includes one fails as a whole.
  *
  * - SCA, SCALLOP_SCA: no weighted source reports SCA (`ERiskyPrice`, 204).
- * - XAUM: `PythRule` is its only weighted source, and the deprecated Pyth feed abstains.
+ * - XAUM: `PythRule` is its only weighted source, and the SDK no longer feeds it.
  * - StakedHouseCoin<SUI>: `gcoin_rule` divides by zero.
  * - the other sCoins: `scoin_rule` calls a Scallop package version that Scallop has
  *   retired (`version::assert_current_version`, 513).

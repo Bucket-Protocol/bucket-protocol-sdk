@@ -18,9 +18,9 @@ import type { Network, SharedObjectRef } from '@/types/index.js';
  * created with `pythLazer` options.
  *
  * Lazer is fail-soft. Without the options, or when the fetch fails, the feed is
- * left out and the PTB still carries every other source: `pyth_rule` reading the
- * on-chain price object, Supra, the LST rules. While `PythLazerRule` carries no
- * aggregator weight that changes nothing. Once it does, `aggregate` aborts
+ * left out and the PTB still carries every other source: Supra and the LST
+ * rules. While `PythLazerRule` carries no aggregator weight that changes
+ * nothing. Once it does, `aggregate` aborts
  * `EMissingPriceSource` for a PTB without the Lazer `feed`, and there is no way
  * to call `feed` without a verified update, so a consumer has to be able to
  * reach Lazer *before* the weight transaction.
