@@ -81,7 +81,7 @@
     "prettier-linter-helpers": "^1.0.1",
     "tsc-alias": "^1.8.16",
     "typescript": "5.9.2",
-    "vitest": "^0.34.1"
+    "vitest": "^4.1.11"
   },
   "engines": {
     "node": ">=20",
