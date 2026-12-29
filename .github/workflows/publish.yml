@@ -93,6 +93,23 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: 24
+      # npm accepts a publish before it serves it: the version shows up in the registry
+      # minutes later, and its tarball later still. `pnpm add` needs both.
+      - name: Wait for npm to serve the release
+        env:
+          VERSION: ${{ needs.publish.outputs.latest-version }}
+        run: |
+          registry=https://registry.npmjs.org/@bucket-protocol/sdk
+          for attempt in $(seq 1 60); do
+            if curl -sf -o /dev/null "$registry/$VERSION" && curl -sf -o /dev/null "$registry/-/sdk-$VERSION.tgz"; then
+              echo "npm serves @bucket-protocol/sdk@$VERSION"
+              exit 0
+            fi
+            echo "attempt $attempt: @bucket-protocol/sdk@$VERSION is not served yet"
+            sleep 15
+          done
+          echo "::error::npm did not serve @bucket-protocol/sdk@$VERSION within 15 minutes"
+          exit 1
       - name: Bump version
         run: pnpm add @bucket-protocol/sdk@${{ needs.publish.outputs.latest-version }} --save-exact
       - name: Create PR
