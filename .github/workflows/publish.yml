@@ -95,20 +95,25 @@ jobs:
           node-version: 24
       # npm accepts a publish before it serves it: the version shows up in the registry
       # minutes later, and its tarball later still. `pnpm add` needs both.
+      # The loop gives up after 13 minutes of wall time, requests included, so its own
+      # error shows before the step's 15-minute limit cuts it off.
       - name: Wait for npm to serve the release
+        timeout-minutes: 15
         env:
           VERSION: ${{ needs.publish.outputs.latest-version }}
         run: |
           registry=https://registry.npmjs.org/@bucket-protocol/sdk
-          for attempt in $(seq 1 60); do
-            if curl -sf -o /dev/null "$registry/$VERSION" && curl -sf -o /dev/null "$registry/-/sdk-$VERSION.tgz"; then
+          served() { curl -sf --connect-timeout 5 --max-time 30 -o /dev/null "$1"; }
+          deadline=$((SECONDS + 780))
+          while ((SECONDS < deadline)); do
+            if served "$registry/$VERSION" && served "$registry/-/sdk-$VERSION.tgz"; then
               echo "npm serves @bucket-protocol/sdk@$VERSION"
               exit 0
             fi
-            echo "attempt $attempt: @bucket-protocol/sdk@$VERSION is not served yet"
+            echo "after ${SECONDS}s: @bucket-protocol/sdk@$VERSION is not served yet"
             sleep 15
           done
-          echo "::error::npm did not serve @bucket-protocol/sdk@$VERSION within 15 minutes"
+          echo "::error::npm did not serve @bucket-protocol/sdk@$VERSION within 13 minutes"
           exit 1
       - name: Bump version
         run: pnpm add @bucket-protocol/sdk@${{ needs.publish.outputs.latest-version }} --save-exact
